@@ -33,7 +33,7 @@ def _parse_sse(text: str):
 
 
 def _fake_answer(answer="Hello from the agent.", tools_used=None):
-    async def _aanswer(question, session_id, source=None):
+    async def _aanswer(question, session_id, source=None, jira=None):
         return agent_service.AgentResult(
             answer=answer, tools_used=list(tools_used or [])
         )
@@ -148,10 +148,27 @@ class TestChat:
 
         assert resp.status_code == 422
 
+    def test_jira_credentials_are_forwarded(self, client, monkeypatch):
+        seen = {}
+
+        async def _aanswer(question, session_id, source=None, jira=None):
+            seen["jira"] = jira
+            return agent_service.AgentResult(answer="ok", tools_used=[])
+
+        monkeypatch.setattr(agent_service, "aanswer_question", _aanswer)
+        resp = client.post(
+            "/ai/chat",
+            json={"question": "hi", "jira": {"access_token": "user-token"}},
+        )
+
+        assert resp.status_code == 200
+        assert seen["jira"].access_token.get_secret_value() == "user-token"
+        assert "user-token" not in repr(seen["jira"])
+
     def test_filename_is_forwarded_as_source(self, client, monkeypatch):
         seen = {}
 
-        async def _aanswer(question, session_id, source=None):
+        async def _aanswer(question, session_id, source=None, jira=None):
             seen["source"] = source
             return agent_service.AgentResult(answer="ok", tools_used=[])
 

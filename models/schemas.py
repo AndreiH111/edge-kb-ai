@@ -1,11 +1,17 @@
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 
 class ChatTurn(BaseModel):
     question: str
     answer: str
+
+
+class JiraCredentials(BaseModel):
+    """The chat user's own Atlassian OAuth access, so Jira tools see only what that user may see."""
+
+    access_token: SecretStr = Field(..., min_length=1)
 
 
 class ChatRequest(BaseModel):
@@ -14,6 +20,8 @@ class ChatRequest(BaseModel):
     filename: Optional[str] = Field(default=None, min_length=1)
     # Earlier turns the client stores; when sent, they replace the server-side session memory.
     history: Optional[List[ChatTurn]] = None
+    # The user's Jira connection; without it Jira tools use the configured service account, if any.
+    jira: Optional[JiraCredentials] = None
 
 
 class ChatSource(BaseModel):
