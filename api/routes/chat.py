@@ -58,7 +58,7 @@ async def ask_question(
 
     source = request.filename if request else None
     result = await agent_service.aanswer_question(
-        user_question, user_session_id, source=source
+        user_question, user_session_id, source=source, jira=request.jira if request else None
     )
     response.set_cookie(
         key="ai_session_id",

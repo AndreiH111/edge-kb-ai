@@ -22,10 +22,12 @@ from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langchain_core.tools import tool
 
+from models.schemas import JiraCredentials
 from services import agent_service
 
 
 _MISSING = object()
+_JIRA_USER = JiraCredentials(access_token="user-token")
 _MODEL_NODE = {"langgraph_node": "model"}
 
 
@@ -408,6 +410,52 @@ class AgentInvocationTests(unittest.TestCase):
 
         self.assertEqual(result.sources, [("fresh", "legacy.pdf")])
 
+    def test_connected_user_gets_jira_tools_acting_as_them(self):
+        @tool
+        def searchJiraIssuesUsingJql(jql: str) -> str:
+            """Search Jira issues (test tool)."""
+            return "PROJ-1: Fix login"
+
+        model = FakeToolCallingModel(
+            messages=iter(
+                [
+                    AIMessage(
+                        content="",
+                        tool_calls=[{"name": "searchJiraIssuesUsingJql", "args": {"jql": "assignee = currentUser()"}, "id": "c1", "type": "tool_call"}],
+                    ),
+                    AIMessage(content="You have PROJ-1."),
+                ]
+            )
+        )
+        shared = FakeAgent(result={"messages": [AIMessage("shared answer")]})
+        self._use_agent(shared)
+        modules, client = make_fake_mcp_adapters(tools=[searchJiraIssuesUsingJql])
+
+        with inject_modules(**modules), inject_services(
+            rag_service=make_fake_rag(llm=model), embed_service=make_fake_embed()
+        ):
+            result = asyncio.run(agent_service.aanswer_question("my issues?", "s1", jira=_JIRA_USER))
+
+        self.assertEqual(result.answer, "You have PROJ-1.")
+        self.assertEqual(result.tools_used, ["searchJiraIssuesUsingJql"])
+        self.assertFalse(shared.called)
+        self.assertEqual(client.instances[-1].config["jira"]["headers"], {"Authorization": "Bearer user-token"})
+
+    def test_unreachable_user_jira_falls_back_to_the_shared_agent(self):
+        shared = FakeAgent(result={"messages": [AIMessage("shared answer")]})
+        self._use_agent(shared)
+        modules, _ = make_fake_mcp_adapters(load_error=RuntimeError("token expired"))
+
+        with inject_modules(**modules), inject_services(
+            rag_service=make_fake_rag(), embed_service=make_fake_embed()
+        ), self.assertLogs(
+            agent_service.logger, level="WARNING"
+        ):
+            result = asyncio.run(agent_service.aanswer_question("my issues?", "s1", jira=_JIRA_USER))
+
+        self.assertTrue(shared.called)
+        self.assertEqual(result.answer, "shared answer")
+
     def test_fallback_to_legacy_when_no_agent(self):
         """With no agent built, aanswer_question uses the legacy chain."""
         self._use_agent(None)
@@ -607,6 +655,23 @@ class JiraMcpConfigTests(unittest.TestCase):
             config,
             {"jira": {"transport": "streamable_http", "url": "http://localhost:9000/mcp"}},
         )
+
+
+    def test_user_config_calls_atlassians_server_with_only_their_token(self):
+        for transport in ("stdio", "streamable_http"):
+            with patch.object(agent_service, "settings", self._settings(jira_mcp_transport=transport)):
+                config = agent_service._jira_mcp_config(_JIRA_USER)
+
+            self.assertEqual(
+                config,
+                {
+                    "jira": {
+                        "transport": "streamable_http",
+                        "url": "https://mcp.atlassian.com/v2/mcp",
+                        "headers": {"Authorization": "Bearer user-token"},
+                    }
+                },
+            )
 
 
 class HelperTests(unittest.TestCase):
