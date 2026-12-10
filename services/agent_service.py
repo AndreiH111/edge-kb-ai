@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 _agent = None
 
 
+# Atlassian's hosted MCP server; chats of users who connected Jira call it with their own token,
+# whose scopes (granted at login) only allow reading and searching Jira.
+ATLASSIAN_MCP_URL = "https://mcp.atlassian.com/v2/mcp"
+
 # Indexed files named in the system prompt; the rest are summarised as "+N more".
 MAX_PROMPT_SOURCES = 30
 
@@ -78,7 +82,7 @@ def system_prompt(request: ModelRequest) -> str:
         files,
         f"Your tools: {', '.join(tool_names)}.",
     ]
-    if any(name.startswith("jira_") for name in tool_names):
+    if any("jira" in name.lower() for name in tool_names):
         lines.append(
             "Jira tools are read-only: use them for Jira projects, issues, sprints and boards, "
             "and decline any request to create, change or delete anything in Jira. "
@@ -216,8 +220,16 @@ def query_spreadsheet(
         return f"query_spreadsheet failed: {exc}"
 
 
-def _jira_mcp_config() -> dict:
-    """Build the ``MultiServerMCPClient`` configuration for the Jira server."""
+def _jira_mcp_config(user=None) -> dict:
+    """Build the ``MultiServerMCPClient`` configuration for the Jira server.
+
+    ``user`` (``JiraCredentials``) connects to Atlassian's hosted MCP server as
+    that user instead of to the configured service-account server.
+    """
+    if user:
+        headers = {"Authorization": f"Bearer {user.access_token.get_secret_value()}"}
+        return {"jira": {"transport": "streamable_http", "url": ATLASSIAN_MCP_URL, "headers": headers}}
+
     if settings.jira_mcp_transport == "streamable_http":
         return {"jira": {"transport": "streamable_http", "url": settings.jira_mcp_url}}
 
@@ -240,14 +252,14 @@ def _jira_mcp_config() -> dict:
     }
 
 
-async def _load_jira_tools(stack: contextlib.AsyncExitStack) -> list:
-    """Open a single long-lived MCP session (kept alive by ``stack``) and return
-    the Jira tools it exposes. Imports the MCP adapters lazily so the package is
-    only required when Jira is actually enabled."""
+async def _load_jira_tools(stack: contextlib.AsyncExitStack, user=None) -> list:
+    """Open an MCP session (kept alive by ``stack``) and return the Jira tools it
+    exposes, acting as ``user`` when given. Imports the MCP adapters lazily so the
+    package is only required when Jira is actually enabled."""
     from langchain_mcp_adapters.client import MultiServerMCPClient
     from langchain_mcp_adapters.tools import load_mcp_tools
 
-    client = MultiServerMCPClient(_jira_mcp_config())
+    client = MultiServerMCPClient(_jira_mcp_config(user))
     session = await stack.enter_async_context(client.session("jira"))
     return await load_mcp_tools(session)
 
@@ -366,13 +378,14 @@ def _extract_tools_used(messages) -> List[str]:
 
 
 async def aanswer_question(
-    question: str, session_id: str, source: Optional[str] = None
+    question: str, session_id: str, source: Optional[str] = None, jira=None
 ) -> AgentResult:
     """Answer a question with the agent, reusing the legacy chat-history store.
 
     Falls back to the synchronous legacy RAG chain when the agent is unavailable
     or an invocation fails (e.g. a local model that cannot tool-call).
-    ``source`` limits retrieval to that one indexed file.
+    ``source`` limits retrieval to that one indexed file. ``jira``
+    (``JiraCredentials``) gives this turn Jira tools that act as the user.
     """
     from services import embed_service
 
@@ -380,10 +393,28 @@ async def aanswer_question(
     # reaches retrieval running in worker threads too.
     user_question.set(question)  # no reset: each request runs in its own asyncio task context
     with embed_service.use_source(source):
-        return await _aanswer_question(question, session_id)
+        if jira is None or _agent is None:
+            return await _aanswer_question(question, session_id, _agent)
+        async with contextlib.AsyncExitStack() as stack:
+            return await _aanswer_question(question, session_id, await _user_agent(stack, jira))
 
 
-async def _aanswer_question(question: str, session_id: str) -> AgentResult:
+async def _user_agent(stack: contextlib.AsyncExitStack, jira):
+    """An agent whose Jira tools act as the chat user, or the shared agent if their Jira is unreachable."""
+    from services import rag_service
+
+    try:
+        jira_tools = await _load_jira_tools(stack, jira)
+    except Exception as exc:  # noqa: BLE001 - answer without the user's Jira rather than fail the chat
+        logger.warning("The user's Jira MCP is unavailable; using the shared agent: %s", exc)
+        return _agent
+    # shortcut: opens an MCP session and builds an agent per chat; cache them per user if that latency matters.
+    return create_agent(
+        rag_service.create_llm(), [*_knowledge_base_tools(), *jira_tools], middleware=[system_prompt]
+    )
+
+
+async def _aanswer_question(question: str, session_id: str, agent) -> AgentResult:
     from services import rag_service
 
     history = rag_service.get_history(session_id)
@@ -400,14 +431,14 @@ async def _aanswer_question(question: str, session_id: str) -> AgentResult:
     passages: list = []
     rag_service.turn_passages.set(passages)
 
-    if _agent is None:
+    if agent is None:
         answer = await asyncio.to_thread(rag_service.answer_question, question, session_id)
         return AgentResult(answer=answer, tools_used=[], sources=rag_service.cited_sources(answer))
 
     messages = [*rag_service.recent_messages(history), HumanMessage(content=question)]
 
     try:
-        result = await _agent.ainvoke({"messages": messages})
+        result = await agent.ainvoke({"messages": messages})
     except Exception:
         logger.exception("Agent invocation failed; falling back to legacy RAG chain.")
         passages.clear()
