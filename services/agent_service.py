@@ -42,16 +42,19 @@ ATLASSIAN_MCP_URL = "https://mcp.atlassian.com/v2/mcp"
 MAX_PROMPT_SOURCES = 30
 
 PROMPT_RULES = """Rules:
-- You know nothing about the user's data except what your tools return. Call a tool before answering any question \
-about it, and never say information is missing before you have searched.
+- Read the earlier turns in this chat to resolve references and short follow-ups. For a repeat, clarification \
+or rephrasing already covered by this chat, answer directly from the conversation without calling a tool. \
+Use the most recent relevant details even if a later search found nothing.
+- Use tools for new facts, verification, current status or calculations. When a file is pinned, verify file-specific \
+claims against that file even if another file was discussed earlier.
 - Search with short standalone keyword queries; resolve names and references from the conversation. If results are \
 thin, search again with different wording. To compare items, search once per item.
 - Never estimate counts, totals or averages from a few passages: use a tool that computes over all rows if you have \
 one, otherwise say the passages may not cover every row.
-- If the results do not answer the question, or it needs a system none of your tools reach, say plainly what is \
-missing instead of guessing.
+- An empty search does not invalidate earlier messages. Distinguish what was discussed from what you can verify \
+now. If neither the conversation nor the tools supply an answer, say what is missing instead of guessing.
 - Reply in the user's language. Use markdown tables for multi-row data.
-- Cite the passages you used as [n] with their file name; do not cite passages you did not use."""
+- Cite only passages retrieved and used this turn as [n] with their file name. Never reuse old citation numbers."""
 
 
 @dynamic_prompt
@@ -135,8 +138,8 @@ user_question: ContextVar[Optional[str]] = ContextVar("user_question", default=N
 @tool
 def search_knowledge_base(query: str) -> str:
     """Search the uploaded documents (Excel/PDF/PowerPoint) for information
-    relevant to the query. Use this for any question about the knowledge base's
-    contents. Returns the most relevant passages, or a message if none match."""
+    relevant to the query. Use this for new document facts or verification.
+    Returns the most relevant passages, or a message if none match."""
     from services import rag_graph, rag_service
 
     documents = rag_graph.retrieve(query, question=user_question.get())
@@ -146,8 +149,8 @@ def search_knowledge_base(query: str) -> str:
     context = rag_service.format_context(documents)
     if any(doc.metadata.get("low_relevance") for doc in documents):
         return (
-            "Note: no passage below was judged relevant to the question. Unless they clearly answer "
-            "it, say the knowledge base doesn't seem to contain the answer instead of guessing.\n\n"
+            "Note: no passage below was judged relevant to the question. Use only passages that clearly answer the "
+            "question. Earlier chat messages can still answer a follow-up.\n\n"
             + context
         )
     return context

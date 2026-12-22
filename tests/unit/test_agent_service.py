@@ -307,6 +307,31 @@ class AgentInvocationTests(unittest.TestCase):
         self.addCleanup(setattr, agent_service, "_agent", agent_service._agent)
         agent_service._agent = agent
 
+    def test_follow_up_can_use_the_selected_chat_without_a_document_search(self):
+        question = "How do I request access to an application?"
+        answer = "Open User Management and select Applications."
+        follow_up = "how to request the app?"
+        rag = make_fake_rag()
+        rag.add_chat_history(rag.get_history("saved"), question, answer)
+        model = FakeToolCallingModel(messages=iter([AIMessage(answer), AIMessage("Which app?")]))
+        tools = [agent_service.search_knowledge_base]
+        self._use_agent(create_agent(model, tools, middleware=[agent_service.system_prompt]))
+
+        with inject_services(rag_service=rag, embed_service=make_fake_embed()), patch.object(
+            FakeToolCallingModel, "_generate", wraps=model._generate
+        ) as generate:
+            asyncio.run(agent_service.aanswer_question(follow_up, "saved"))
+            asyncio.run(agent_service.aanswer_question(follow_up, "new"))
+
+        saved, fresh = [call.args[0] for call in generate.call_args_list]
+        self.assertIn("answer directly from the conversation without calling a tool", saved[0].content)
+        self.assertNotIn("Call a tool before answering any question", saved[0].content)
+        self.assertEqual(
+            [(m.type, m.content) for m in saved[1:]],
+            [("human", question), ("ai", answer), ("human", follow_up)],
+        )
+        self.assertEqual([(m.type, m.content) for m in fresh[1:]], [("human", follow_up)])
+
     def test_agent_invokes_tool_and_records_history(self):
         """The agent calls the tool, and aanswer_question surfaces the answer,
         the tool name, and appends the turn to the shared history store."""
